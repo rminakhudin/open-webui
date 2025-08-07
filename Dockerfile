@@ -32,6 +32,8 @@ ARG BUILD_HASH
 
 WORKDIR /app
 
+RUN npm config set registry https://registry.npmmirror.com
+
 # to store git revision in build
 RUN apk add --no-cache git
 
