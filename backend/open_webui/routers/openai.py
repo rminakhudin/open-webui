@@ -1066,6 +1066,179 @@ async def embeddings(request: Request, form_data: dict, user):
         if not streaming:
             await cleanup_response(r, session)
 
+@router.post("/completions")
+async def generate_completion(
+    request: Request,
+    form_data: dict,
+    user=Depends(get_verified_user),
+    bypass_filter: Optional[bool] = False,
+):
+    """
+    Proxy request to the /completions endpoint with model access control.
+    """
+    if BYPASS_MODEL_ACCESS_CONTROL:
+        bypass_filter = True
+
+    payload = {**form_data}
+    metadata = payload.pop("metadata", None)
+
+    model_id = form_data.get("model")
+    model_info = Models.get_model_by_id(model_id)
+
+    # === Model Resolution & Access Control ===
+    if model_info:
+        if model_info.base_model_id:
+            payload["model"] = model_info.base_model_id
+            model_id = model_info.base_model_id
+
+        params = model_info.params.model_dump()
+        if params:
+            system = params.pop("system", None)
+            # Apply model-specific overrides
+            payload = apply_model_params_to_body_openai(params, payload)
+            payload = apply_model_system_prompt_to_body(system, payload, metadata, user)
+
+        # Access control for non-admin users
+        if not bypass_filter and user.role == "user":
+            if not (
+                user.id == model_info.user_id
+                or has_access(user.id, type="read", access_control=model_info.access_control)
+            ):
+                raise HTTPException(status_code=403, detail="Model not found")
+    elif not bypass_filter:
+        if user.role != "admin":
+            raise HTTPException(status_code=403, detail="Model not found")
+
+    # Resolve backend index
+    await get_all_models(request, user=user)
+    model = request.app.state.OPENAI_MODELS.get(model_id)
+    if not model:
+        raise HTTPException(status_code=404, detail="Model not found")
+    idx = model["urlIdx"]
+
+    # Get API config
+    api_config = request.app.state.config.OPENAI_API_CONFIGS.get(
+        str(idx),
+        request.app.state.config.OPENAI_API_CONFIGS.get(
+            request.app.state.config.OPENAI_API_BASE_URLS[idx], {}
+        ),
+    )
+
+    url = request.app.state.config.OPENAI_API_BASE_URLS[idx]
+    key = request.app.state.config.OPENAI_API_KEYS[idx]
+
+    # Handle prefix_id (e.g. OpenRouter-style prefixes)
+    prefix_id = api_config.get("prefix_id", None)
+    if prefix_id:
+        payload["model"] = payload["model"].replace(f"{prefix_id}.", "")
+
+    # Add user info if it's a pipeline model
+    if "pipeline" in model and model.get("pipeline"):
+        payload["user"] = {
+            "name": user.name,
+            "id": user.id,
+            "email": user.email,
+            "role": user.role,
+        }
+
+    headers = {
+        "Content-Type": "application/json",
+        **(
+            {
+                "HTTP-Referer": "https://openwebui.com/",
+                "X-Title": "Open WebUI",
+            }
+            if "openrouter.ai" in url
+            else {}
+        ),
+        **(
+            {
+                "X-OpenWebUI-User-Name": quote(user.name, safe=" "),
+                "X-OpenWebUI-User-Id": user.id,
+                "X-OpenWebUI-User-Email": user.email,
+                "X-OpenWebUI-User-Role": user.role,
+                **(
+                    {"X-OpenWebUI-Chat-Id": metadata["chat_id"]}
+                    if metadata and metadata.get("chat_id")
+                    else {}
+                ),
+            }
+            if ENABLE_FORWARD_USER_INFO_HEADERS
+            else {}
+        ),
+    }
+
+    # Azure support
+    if api_config.get("azure", False):
+        api_version = api_config.get("api_version", "2023-03-15-preview")
+        # Note: Azure doesn't use `/completions` for text-generation, but some custom endpoints might
+        base_url = url.rstrip("/")
+        request_url = f"{base_url}/completions?api-version={api_version}"
+        headers["api-key"] = key
+        headers["api-version"] = api_version
+    else:
+        base_url = url.rstrip("/")
+        request_url = f"{base_url}/completions"
+        headers["Authorization"] = f"Bearer {key}"
+
+    # Serialize payload
+    payload = json.dumps(payload)
+
+    # === Forward Request ===
+    session = None
+    streaming = False
+    response = None
+
+    try:
+        session = aiohttp.ClientSession(
+            trust_env=True,
+            timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT),
+        )
+
+        r = await session.request(
+            method="POST",
+            url=request_url,
+            data=payload,
+            headers=headers,
+            ssl=AIOHTTP_CLIENT_SESSION_SSL,
+        )
+
+        # Handle streaming
+        if "text/event-stream" in r.headers.get("Content-Type", ""):
+            streaming = True
+            return StreamingResponse(
+                r.content,
+                status_code=r.status,
+                headers=dict(r.headers),
+                background=BackgroundTask(cleanup_response, response=r, session=session),
+            )
+
+        # Handle regular JSON response
+        try:
+            response = await r.json()
+        except Exception as e:
+            log.error(f"Failed to parse JSON response: {e}")
+            response = await r.text()
+
+        r.raise_for_status()
+        return response
+
+    except Exception as e:
+        log.exception("Proxy error in /completions")
+
+        detail = None
+        if isinstance(response, dict) and "error" in response:
+            detail = response["error"].get("message", str(response["error"]))
+        elif isinstance(response, str):
+            detail = response
+
+        raise HTTPException(
+            status_code=r.status if r else 500,
+            detail=detail or "Open WebUI: Failed to connect to backend"
+        )
+    finally:
+        if not streaming and session:
+            await cleanup_response(r, session)
 
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
