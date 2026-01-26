@@ -1072,6 +1072,8 @@ async def generate_completion(
     form_data: dict,
     user=Depends(get_verified_user),
     bypass_filter: Optional[bool] = False,
+    bypass_system_prompt: bool = False,
+    db: Session = Depends(get_session),
 ):
     """
     Proxy request to the /completions endpoint with model access control.
@@ -1079,60 +1081,78 @@ async def generate_completion(
     if BYPASS_MODEL_ACCESS_CONTROL:
         bypass_filter = True
 
+    idx = 0
+
     payload = {**form_data}
     metadata = payload.pop("metadata", None)
 
     model_id = form_data.get("model")
-    model_info = Models.get_model_by_id(model_id)
+    model_info = Models.get_model_by_id(model_id, db=db)
 
     # === Model Resolution & Access Control ===
     if model_info:
         if model_info.base_model_id:
-            payload["model"] = model_info.base_model_id
-            model_id = model_info.base_model_id
+            base_model_id = (
+                request.base_model_id
+                if hasattr(request, "base_model_id")
+                else model_info.base_model_id
+            )  # Use request's base_model_id if available
+            payload["model"] = base_model_id
+            model_id = base_model_id
 
         params = model_info.params.model_dump()
         if params:
             system = params.pop("system", None)
             # Apply model-specific overrides
             payload = apply_model_params_to_body_openai(params, payload)
-            payload = apply_model_system_prompt_to_body(system, payload, metadata, user)
+            if not bypass_system_prompt:
+                payload = apply_system_prompt_to_body(system, payload, metadata, user)
 
-        # Access control for non-admin users
+        # Check if user has access to the model
         if not bypass_filter and user.role == "user":
             if not (
                 user.id == model_info.user_id
-                or has_access(user.id, type="read", access_control=model_info.access_control)
+                or has_access(
+                    user.id,
+                    type="read",
+                    access_control=model_info.access_control,
+                    db=db,
+                )
             ):
-                raise HTTPException(status_code=403, detail="Model not found")
+                raise HTTPException(
+                    status_code=403,
+                    detail="Model not found",
+                )
     elif not bypass_filter:
         if user.role != "admin":
-            raise HTTPException(status_code=403, detail="Model not found")
+            raise HTTPException(
+                status_code=403,
+                detail="Model not found",
+            )
 
-    # Resolve backend index
     await get_all_models(request, user=user)
     model = request.app.state.OPENAI_MODELS.get(model_id)
-    if not model:
-        raise HTTPException(status_code=404, detail="Model not found")
-    idx = model["urlIdx"]
+    if model:
+        idx = model["urlIdx"]
+    else:
+        raise HTTPException(
+            status_code=404,
+            detail="Model not found",
+        )
 
-    # Get API config
+    # Get the API config for the model
     api_config = request.app.state.config.OPENAI_API_CONFIGS.get(
         str(idx),
         request.app.state.config.OPENAI_API_CONFIGS.get(
             request.app.state.config.OPENAI_API_BASE_URLS[idx], {}
-        ),
+        ),  # Legacy support
     )
 
-    url = request.app.state.config.OPENAI_API_BASE_URLS[idx]
-    key = request.app.state.config.OPENAI_API_KEYS[idx]
-
-    # Handle prefix_id (e.g. OpenRouter-style prefixes)
     prefix_id = api_config.get("prefix_id", None)
     if prefix_id:
         payload["model"] = payload["model"].replace(f"{prefix_id}.", "")
 
-    # Add user info if it's a pipeline model
+    # Add user info to the payload if the model is a pipeline
     if "pipeline" in model and model.get("pipeline"):
         payload["user"] = {
             "name": user.name,
@@ -1141,58 +1161,56 @@ async def generate_completion(
             "role": user.role,
         }
 
-    headers = {
-        "Content-Type": "application/json",
-        **(
-            {
-                "HTTP-Referer": "https://openwebui.com/",
-                "X-Title": "Open WebUI",
-            }
-            if "openrouter.ai" in url
-            else {}
-        ),
-        **(
-            {
-                "X-OpenWebUI-User-Name": quote(user.name, safe=" "),
-                "X-OpenWebUI-User-Id": user.id,
-                "X-OpenWebUI-User-Email": user.email,
-                "X-OpenWebUI-User-Role": user.role,
-                **(
-                    {"X-OpenWebUI-Chat-Id": metadata["chat_id"]}
-                    if metadata and metadata.get("chat_id")
-                    else {}
-                ),
-            }
-            if ENABLE_FORWARD_USER_INFO_HEADERS
-            else {}
-        ),
-    }
+    url = request.app.state.config.OPENAI_API_BASE_URLS[idx]
+    key = request.app.state.config.OPENAI_API_KEYS[idx]
 
-    # Azure support
+    # Check if model is a reasoning model that needs special handling
+    if is_openai_reasoning_model(payload["model"]):
+        payload = openai_reasoning_model_handler(payload)
+    elif "api.openai.com" not in url:
+        # Remove "max_completion_tokens" from the payload for backward compatibility
+        if "max_completion_tokens" in payload:
+            payload["max_tokens"] = payload["max_completion_tokens"]
+            del payload["max_completion_tokens"]
+
+    if "max_tokens" in payload and "max_completion_tokens" in payload:
+        del payload["max_tokens"]
+
+    # Convert the modified body back to JSON
+    if "logit_bias" in payload and payload["logit_bias"]:
+        logit_bias = convert_logit_bias_input_to_json(payload["logit_bias"])
+
+        if logit_bias:
+            payload["logit_bias"] = json.loads(logit_bias)
+
+    headers, cookies = await get_headers_and_cookies(
+        request, url, key, api_config, metadata, user=user
+    )
+
     if api_config.get("azure", False):
         api_version = api_config.get("api_version", "2023-03-15-preview")
-        # Note: Azure doesn't use `/completions` for text-generation, but some custom endpoints might
-        base_url = url.rstrip("/")
-        request_url = f"{base_url}/completions?api-version={api_version}"
-        headers["api-key"] = key
-        headers["api-version"] = api_version
-    else:
-        base_url = url.rstrip("/")
-        request_url = f"{base_url}/completions"
-        headers["Authorization"] = f"Bearer {key}"
+        request_url, payload = convert_to_azure_payload(url, payload, api_version)
 
-    # Serialize payload
+        # Only set api-key header if not using Azure Entra ID authentication
+        auth_type = api_config.get("auth_type", "bearer")
+        if auth_type not in ("azure_ad", "microsoft_entra_id"):
+            headers["api-key"] = key
+
+        headers["api-version"] = api_version
+        request_url = f"{request_url}/completions?api-version={api_version}"
+    else:
+        request_url = f"{url}/completions"
+
     payload = json.dumps(payload)
 
-    # === Forward Request ===
+    r = None
     session = None
     streaming = False
     response = None
 
     try:
         session = aiohttp.ClientSession(
-            trust_env=True,
-            timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT),
+            trust_env=True, timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT)
         )
 
         r = await session.request(
@@ -1200,44 +1218,44 @@ async def generate_completion(
             url=request_url,
             data=payload,
             headers=headers,
+            cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
         )
 
-        # Handle streaming
+        # Check if response is SSE
         if "text/event-stream" in r.headers.get("Content-Type", ""):
             streaming = True
             return StreamingResponse(
-                r.content,
+                stream_chunks_handler(r.content),
                 status_code=r.status,
                 headers=dict(r.headers),
-                background=BackgroundTask(cleanup_response, response=r, session=session),
+                background=BackgroundTask(
+                    cleanup_response, response=r, session=session
+                ),
             )
+        else:
+            try:
+                response = await r.json()
+            except Exception as e:
+                log.error(e)
+                response = await r.text()
 
-        # Handle regular JSON response
-        try:
-            response = await r.json()
-        except Exception as e:
-            log.error(f"Failed to parse JSON response: {e}")
-            response = await r.text()
+            if r.status >= 400:
+                if isinstance(response, (dict, list)):
+                    return JSONResponse(status_code=r.status, content=response)
+                else:
+                    return PlainTextResponse(status_code=r.status, content=response)
 
-        r.raise_for_status()
-        return response
-
+            return response
     except Exception as e:
-        log.exception("Proxy error in /completions")
-
-        detail = None
-        if isinstance(response, dict) and "error" in response:
-            detail = response["error"].get("message", str(response["error"]))
-        elif isinstance(response, str):
-            detail = response
+        log.exception(e)
 
         raise HTTPException(
             status_code=r.status if r else 500,
-            detail=detail or "Open WebUI: Failed to connect to backend"
+            detail="Open WebUI: Server Connection Error",
         )
     finally:
-        if not streaming and session:
+        if not streaming:
             await cleanup_response(r, session)
 
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
